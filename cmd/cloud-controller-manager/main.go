@@ -34,13 +34,15 @@ import (
 	_ "k8s.io/component-base/metrics/prometheus/clientgo" // load all the prometheus client-go plugins
 	_ "k8s.io/component-base/metrics/prometheus/version"  // for version metric registration
 	"k8s.io/klog/v2"
-	kcmnames "k8s.io/kubernetes/cmd/kube-controller-manager/names"
 
+	"k8s.io/cloud-provider-gcp/pkg/controller/dynamicpodip"
 	"k8s.io/cloud-provider-gcp/providers/gce"
 	_ "k8s.io/cloud-provider-gcp/providers/gce"
 )
 
 const (
+	// nodeIpamControllerName matches NodeIpamController in k8s.io/kubernetes/cmd/kube-controller-manager/names.
+	nodeIpamControllerName          = "node-ipam-controller"
 	gkeServiceLBControllerName      = "gke-service-lb-controller"
 	gkeServiceControllerClientName  = "gke-service-controller"
 	gkeServiceAlias                 = "gke-service"
@@ -149,10 +151,13 @@ func main() {
 	cloudProviderFS.StringVar(&dynamicPodIPBackend, "dynamic-pod-ip-backend", "", "Selects the Pod IP allocation backend for the dynamic-pod-ip-controller ('alias-ranges' or 'ane'). Defaults to 'alias-ranges'. Requires --enable-dynamic-pod-ip-controller to be true.")
 
 	// add new controllers and initializers
-	nodeIpamController := nodeIPAMController{}
+	publishedCIDRStore := dynamicpodip.NewPublishedPodCIDRStore()
+	nodeIpamController := nodeIPAMController{
+		publishedCIDRStore: publishedCIDRStore,
+	}
 	nodeIpamController.nodeIPAMControllerOptions.NodeIPAMControllerConfiguration = &nodeIpamController.nodeIPAMControllerConfiguration
 	nodeIpamController.nodeIPAMControllerOptions.AddFlags(fss.FlagSet("nodeipam controller"))
-	controllerInitializers[kcmnames.NodeIpamController] = app.ControllerInitFuncConstructor{
+	controllerInitializers[nodeIpamControllerName] = app.ControllerInitFuncConstructor{
 		Constructor: nodeIpamController.startNodeIpamControllerWrapper,
 	}
 
@@ -175,7 +180,12 @@ func main() {
 	}
 
 	controllerInitializers["dynamicpodip"] = app.ControllerInitFuncConstructor{
-		Constructor: startDynamicPodIPControllerWrapper,
+		Constructor: func(initContext app.ControllerInitContext, completedConfig *cloudcontrollerconfig.CompletedConfig, cloud cloudprovider.Interface) app.InitFunc {
+			// Flags are parsed before constructors run, so the nodeipam
+			// --enable-multi-networking option is readable here; the same
+			// pattern is used for the tenant controller manager below.
+			return startDynamicPodIPControllerWrapper(initContext, completedConfig, cloud, nodeIpamController.nodeIPAMControllerOptions.EnableMultiNetworking, publishedCIDRStore)
+		},
 	}
 
 	controllerInitializers[gkeServiceLBControllerName] = app.ControllerInitFuncConstructor{
@@ -201,7 +211,7 @@ func main() {
 	app.ControllersDisabledByDefault.Insert("dynamicpodip")
 
 	aliasMap := names.CCMControllerAliases()
-	aliasMap["nodeipam"] = kcmnames.NodeIpamController
+	aliasMap["nodeipam"] = nodeIpamControllerName
 	aliasMap[gkeServiceAlias] = gkeServiceLBControllerName
 	aliasMap[gkeTenantControllerManagerAlias] = gkeTenantControllerManagerName
 
