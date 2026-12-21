@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"slices"
 	"strconv"
@@ -63,6 +64,8 @@ import (
 const (
 	// ProviderName is the official const representation of the Google Cloud Provider
 	ProviderName = "gce"
+
+	componentVersionEnv = "COMPONENT_VERSION"
 
 	k8sNodeRouteTag = "k8s-node-route"
 
@@ -231,14 +234,6 @@ type Cloud struct {
 	// Enable this ony when the Node's .spec.providerID can be fully trusted.
 	projectFromNodeProviderID bool
 
-	// enableDiscretePortForwarding enables forwarding of individual ports
-	// instead of port ranges in Forwarding Rules for external load balancers.
-	enableDiscretePortForwarding bool
-
-	// externalInstanceGroupsPrefix if set, finds instance groups with
-	// the provided prefix and considers them for ILB backends.
-	externalInstanceGroupsPrefix string
-
 	// enableRBSDefaultForL4NetLB disable Service controller from picking up services by default
 	enableRBSDefaultForL4NetLB bool
 
@@ -361,10 +356,6 @@ type ConfigGlobal struct {
 	// FirewallRulesManagement indicates whether the provider should handle all firewall
 	// operations, such as creation, deletion, and updates.
 	FirewallRulesManagement string `gcfg:"firewall-rules-management"`
-
-	// ExternalInstanceGroupsPrefix, when not-empty, is used to filter instance groups (from an external GCP Project)
-	// and include them in the backend for ILB.
-	ExternalInstanceGroupsPrefix string `gcfg:"external-instance-groups-prefix"`
 }
 
 // ConfigFile is the struct used to parse the /etc/gce.conf configuration file.
@@ -400,9 +391,6 @@ type CloudConfig struct {
 	AlphaFeatureGate        *AlphaFeatureGate
 	StackType               string
 	FirewallRulesManagement string
-
-	// Separating our carry from the upstream to avoid a reflow
-	ExternalInstanceGroupsPrefix string
 }
 
 func init() {
@@ -410,8 +398,7 @@ func init() {
 		ProviderName,
 		func(config io.Reader) (cloudprovider.Interface, error) {
 			return newGCECloud(config)
-		},
-	)
+		})
 }
 
 // Services is the set of all versions of the compute service.
@@ -502,8 +489,6 @@ func GenerateCloudConfig(configFile *ConfigFile) (cloudConfig *CloudConfig, err 
 			return nil, fmt.Errorf("invalid firewall-rules-management %q: must be %q or %q",
 				m, firewallRulesManagementEnabled, firewallRulesManagementDisabled)
 		}
-
-		cloudConfig.ExternalInstanceGroupsPrefix = configFile.Global.ExternalInstanceGroupsPrefix
 	}
 
 	// retrieve projectID and zone
@@ -615,6 +600,17 @@ func clientOptions(ts oauth2.TokenSource) ([]option.ClientOption, error) {
 	return opts, nil
 }
 
+// gceUserAgent builds the User-Agent string supplied to Google API clients.
+// When COMPONENT_VERSION is set (e.g. via the Downward API from the
+// components.gke.io/component-version pod annotation on GKE), it includes
+// gke-cloud-controller-manager/<version> while preserving the Kubernetes/<semver> prefix.
+func gceUserAgent(k8sVersion string) string {
+	if v := strings.TrimSpace(os.Getenv(componentVersionEnv)); v != "" {
+		return fmt.Sprintf("Kubernetes/%s (gke-cloud-controller-manager/%s)", k8sVersion, v)
+	}
+	return fmt.Sprintf("Kubernetes/%s (%s %s)", k8sVersion, runtime.GOOS, runtime.GOARCH)
+}
+
 // CreateGCECloud creates a Cloud object using the specified parameters.
 // If no networkUrl is specified, loads networkName via rest call.
 // If no tokenSource is specified, uses FindDefaultCredentials.
@@ -630,7 +626,7 @@ func CreateGCECloud(config *CloudConfig) (*Cloud, error) {
 
 	// Create a user-agent header append string to supply to the Google API
 	// clients, to identify Kubernetes as the origin of the GCP API calls.
-	userAgent := fmt.Sprintf("Kubernetes/%s (%s %s)", version, runtime.GOOS, runtime.GOARCH) // e.g. "Kubernetes/v1.18.0 (linux amd64)"
+	userAgent := gceUserAgent(version)
 
 	// Use ProjectID for NetworkProjectID, if it wasn't explicitly set.
 	if config.NetworkProjectID == "" {
@@ -754,9 +750,6 @@ func CreateGCECloud(config *CloudConfig) (*Cloud, error) {
 		stackType:                StackType(config.StackType),
 		firewallRulesManagement:  FirewallRulesManagement(config.FirewallRulesManagement),
 	}
-
-	// Moving our carry code out of the literal to avoid conflicts
-	gce.externalInstanceGroupsPrefix = config.ExternalInstanceGroupsPrefix
 
 	gce.manager = &gceServiceManager{gce}
 	gce.aneService = &gceANEService{gce: gce}
